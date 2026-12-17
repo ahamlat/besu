@@ -1189,21 +1189,38 @@ public class BlockTransactionSelector implements BlockTransactionSelectionServic
   private void notifySelected(
       final TransactionEvaluationContext evaluationContext,
       final TransactionProcessingResult processingResult) {
-
-    for (var selector : transactionSelectors) {
-      selector.onTransactionSelected(evaluationContext, processingResult);
+    // runs inside commit(), after the tx was added to the selection results and before its
+    // state changes are committed: an exception here must not split the two
+    try {
+      for (var selector : transactionSelectors) {
+        selector.onTransactionSelected(evaluationContext, processingResult);
+      }
+      pluginTransactionSelector.onTransactionSelected(evaluationContext, processingResult);
+    } catch (final RuntimeException e) {
+      LOG.error(
+          "Error notifying the selection of transaction {}, it stays selected",
+          evaluationContext.getTransaction().getHash(),
+          e);
     }
-    pluginTransactionSelector.onTransactionSelected(evaluationContext, processingResult);
   }
 
   private void notifyNotSelected(
       final TransactionEvaluationContext evaluationContext,
       final TransactionSelectionResult selectionResult) {
-
-    for (var selector : transactionSelectors) {
-      selector.onTransactionNotSelected(evaluationContext, selectionResult);
+    // runs inside rollback(): an exception here would skip resetting the selectors state and
+    // the world state updater
+    try {
+      for (var selector : transactionSelectors) {
+        selector.onTransactionNotSelected(evaluationContext, selectionResult);
+      }
+      pluginTransactionSelector.onTransactionNotSelected(evaluationContext, selectionResult);
+    } catch (final RuntimeException e) {
+      LOG.error(
+          "Error notifying that transaction {} was not selected with result {}",
+          evaluationContext.getTransaction().getHash(),
+          selectionResult,
+          e);
     }
-    pluginTransactionSelector.onTransactionNotSelected(evaluationContext, selectionResult);
   }
 
   private long nanosToMillis(final long nanos) {

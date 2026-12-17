@@ -33,7 +33,9 @@ import static org.hyperledger.besu.plugin.data.TransactionSelectionResult.SELECT
 import static org.hyperledger.besu.plugin.data.TransactionSelectionResult.TX_EVALUATION_TOO_LONG;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -88,6 +90,7 @@ import org.hyperledger.besu.evm.gascalculator.GasCalculator;
 import org.hyperledger.besu.evm.internal.EvmConfiguration;
 import org.hyperledger.besu.evm.internal.EvmInterruptedException;
 import org.hyperledger.besu.evm.internal.EvmKillSwitch;
+import org.hyperledger.besu.evm.worldstate.WorldUpdater;
 import org.hyperledger.besu.metrics.noop.NoOpMetricsSystem;
 import org.hyperledger.besu.plugin.data.TransactionSelectionResult;
 import org.hyperledger.besu.plugin.services.MetricsSystem;
@@ -1063,6 +1066,68 @@ public abstract class AbstractBlockTransactionSelectorTest {
                   argumentCaptor.getValue().getPendingTransaction();
               assertThat(rejectedTransaction.getTransaction()).isEqualTo(invalidTransaction);
             });
+  }
+
+  @Test
+  public void selectedTransactionsMatchWorldStateWhenOnTransactionSelectedThrows() {
+    final Transaction tx0 = createTransaction(0, Wei.of(20), 21_000, SENDER1);
+    final Transaction tx1 = createTransaction(0, Wei.of(10), 21_000, SENDER2);
+
+    // like a real execution, processing a tx bumps its sender nonce in the given updater
+    for (final Transaction tx : List.of(tx0, tx1)) {
+      when(transactionProcessor.processTransaction(
+              any(), any(), eq(tx), any(), any(), any(), any(), any(), any()))
+          .thenAnswer(
+              invocation -> {
+                final WorldUpdater updater = invocation.getArgument(0);
+                updater.getAccount(tx.getSender()).incrementNonce();
+                return TransactionProcessingResult.successful(
+                    new ArrayList<>(),
+                    21_000,
+                    0,
+                    Bytes.EMPTY,
+                    Optional.empty(),
+                    ValidationResult.valid());
+              });
+    }
+
+    // a plugin whose onTransactionSelected throws for tx1
+    final PluginTransactionSelector pluginSelector = mock(PluginTransactionSelector.class);
+    when(pluginSelector.evaluateTransactionPreProcessing(any())).thenReturn(SELECTED);
+    when(pluginSelector.evaluateTransactionPostProcessing(any(), any())).thenReturn(SELECTED);
+    doThrow(new RuntimeException("plugin bug in onTransactionSelected"))
+        .when(pluginSelector)
+        .onTransactionSelected(
+            argThat(
+                (TransactionEvaluationContext ctx) ->
+                    ctx.getPendingTransaction().getTransaction().equals(tx1)),
+            any());
+    final PluginTransactionSelectorFactory factory = mock(PluginTransactionSelectorFactory.class);
+    when(factory.create(any(), any())).thenReturn(pluginSelector);
+    transactionSelectionService.registerPluginTransactionSelectorFactory(factory);
+
+    final BlockTransactionSelector selector =
+        createBlockSelectorAndSetupTxPool(
+            defaultTestMiningConfiguration,
+            transactionProcessor,
+            createBlock(300_000),
+            AddressHelpers.ofValue(1),
+            Wei.ZERO,
+            transactionSelectionService,
+            List.of());
+
+    transactionPool.addRemoteTransactions(List.of(tx0, tx1));
+
+    final TransactionSelectionResults results = selector.buildTransactionListForBlock();
+
+    // the block is assembled from these results and its state root from worldState, so a failing
+    // notification must not leave tx1 in the results while its state changes are rolled back
+    assertThat(results.getSelectedTransactions()).containsExactly(tx0, tx1);
+    assertThat(results.getReceipts()).hasSize(2);
+    assertThat(results.getCumulativeExecutionGasUsed()).isEqualTo(42_000L);
+    assertThat(results.getNotSelectedTransactions()).isEmpty();
+    assertThat(worldState.get(SENDER1.address()).getNonce()).isEqualTo(1);
+    assertThat(worldState.get(SENDER2.address()).getNonce()).isEqualTo(1);
   }
 
   @Test
